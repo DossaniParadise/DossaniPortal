@@ -951,7 +951,8 @@
 
      Both reads are read-only and fail soft — an outage means no badge
      rather than a broken page. To add a third notification, add its tile to
-     BADGE_TILES, a phrase to BADGE_PHRASE, and a counter to refreshBadges.
+     BADGE_TILES, a phrase to BADGE_PHRASE, and a counter to refreshBadges
+     and the timer in startNotifications.
      ====================================================================== */
 
   /* ---- Things you might actually want to change ---- */
@@ -1532,39 +1533,39 @@
   }
   function clearBadges(){ for(const k in BADGE_TILES) setBadge(k,0); }
 
-  /* ---- Live tile updates ------------------------------------------------
-     Every open portal quietly re-checks the published config so an admin
-     Publish lands on everyone's screen without a refresh. The poll sends NO
-     cache-buster, so Vercel's CDN absorbs the fleet (s-maxage=60) and each
-     client sees a change within a minute or two. The board only re-renders
-     when the published stamp is strictly newer, and never while the admin
-     editor has unsaved work. */
-  const PORTAL_LIVE_MS=90*1000;
+  /* ---- Background check -------------------------------------------------
+     One download every REFRESH_MS keeps both the tiles and the FixMi count
+     current, so an admin Publish lands on every open portal without a
+     refresh. It sends NO cache-buster, so Vercel's CDN answers most of these
+     (s-maxage=60) and a change shows up within about 5 to 6 minutes, or
+     sooner when someone comes back to the tab.
+     The board only re-renders when the published stamp is strictly newer. A
+     newer publish is left alone while the admin editor is open or has
+     unsaved work, and a cached copy older than the one held is ignored. */
   function portalStampOf(m){
     try{ const n=(typeof nodeAt==="function")?nodeAt(m,PORTAL_NODE):null; return String((n&&n.updatedAt)||""); }catch(e){ return ""; }
   }
-  async function pollPortalLive(){
+  async function checkPortal(){
     if(!SESSION) return;
-    if(document.body.classList.contains("adm-open")) return;
-    if(typeof admDirty!=="undefined"&&admDirty) return;
     try{
-      const res=await fetch(ALIGNMENT_API); if(!res.ok) return;
+      const res=await fetch(ALIGNMENT_API); if(!res.ok) throw new Error("HTTP "+res.status);
       const fresh=await res.json();
-      if(portalStampOf(fresh)>portalStampOf(MASTER)){
-        MASTER=fresh; masterAt=Date.now();
-        renderBoard();
-      }
-    }catch(e){}
+      if(!SESSION) return;                    /* signed out while it loaded */
+      const was=portalStampOf(MASTER), now=portalStampOf(fresh);
+      if(now<was) return;
+      const editing=document.body.classList.contains("adm-open")||(typeof admDirty!=="undefined"&&admDirty);
+      if(now>was&&editing) return;
+      MASTER=fresh; masterAt=Date.now();
+      try{ checkAppVersion(); }catch(e){}
+      if(now>was) renderBoard();
+      setBadge("fixmi",fixmiCount());
+    }catch(e){ console.warn("[Portal] background check failed: "+((e&&e.message)||e)); }
   }
-  setInterval(pollPortalLive,PORTAL_LIVE_MS);
-  document.addEventListener("visibilitychange",()=>{
-    if(document.visibilityState==="visible") pollPortalLive();
-  });
 
   function startNotifications(){
     stopNotifications();
     refreshBadges();
-    pollTimer=setInterval(refreshBadges,REFRESH_MS);
+    pollTimer=setInterval(()=>{ lastCheck=Date.now(); refreshPaymiCount(); checkPortal(); },REFRESH_MS);
   }
   function stopNotifications(){ if(pollTimer) clearInterval(pollTimer); pollTimer=null; }
   function refreshBadges(){
@@ -1574,8 +1575,9 @@
   }
 
   document.addEventListener("visibilitychange",()=>{
-    if(document.visibilityState==="visible"&&SESSION&&
-       Date.now()-lastCheck>FOCUS_MIN_GAP_MS) refreshBadges();
+    if(document.visibilityState!=="visible"||!SESSION) return;
+    checkPortal();
+    if(Date.now()-lastCheck>FOCUS_MIN_GAP_MS){ lastCheck=Date.now(); refreshPaymiCount(); }
   });
 
   /* ---- Gate ------------------------------------------------------------ */
@@ -1976,7 +1978,7 @@
      waits, and refreshes the moment the person tabs away and comes back —
      never yanking the page out from under a click.
      ====================================================================== */
-  var APP_VERSION="6.0";
+  var APP_VERSION="6.1";
   (function(){ var fv=document.getElementById("footer-ver"); if(fv) fv.textContent="v"+APP_VERSION; })();
   const VER_PATH=PORTAL_NODE+"/appMeta";
   let _verPublished=false, _updatePending=false, _booted=false;
@@ -3029,6 +3031,8 @@
     try{
       await savePortalConfig(me);
       admDirty=false; masterAt=0;            /* force a fresh master next read */
+      /* Show the publisher's own board the change now, not at the next check. */
+      loadMaster().then(()=>{ if(SESSION) renderBoard(); }).catch(()=>{});
       admNote();
       alert("Published. The new tiles are live for everyone — no upload needed.");
     }catch(err){
